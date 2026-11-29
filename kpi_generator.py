@@ -207,7 +207,7 @@ def compare_periods(current, previous):
     return comparison
 
 
-def _reject_duplicate_headers(csv_file, delimiter=",", encoding="utf-8"):
+def _reject_duplicate_headers(csv_file, delimiter=",", encoding="utf-8", skip_initial_space=False):
     """Inspect original UTF-8 CSV headers without taking ownership of streams."""
     def header_lines(source):
         # csv.reader needs physical lines even for StringIO objects whose default
@@ -226,6 +226,8 @@ def _reject_duplicate_headers(csv_file, delimiter=",", encoding="utf-8"):
                     first = False
                     if char == "\ufeff":
                         continue
+                if char == "\x00":
+                    raise ValueError("CSV headers must not contain NUL characters.")
                 chars.append(char)
                 if char == "\r":
                     following = source.read(1)
@@ -250,7 +252,7 @@ def _reject_duplicate_headers(csv_file, delimiter=",", encoding="utf-8"):
         opener = {".gz": gzip.open, ".bz2": bz2.open, ".xz": lzma.open}.get(Path(csv_file).suffix, open)
         try:
             with opener(csv_file, mode="rt", encoding=encoding, newline="") as source:
-                headers = next(csv.reader(header_lines(source), delimiter=delimiter), [])
+                headers = next(csv.reader(header_lines(source), delimiter=delimiter, skipinitialspace=skip_initial_space), [])
         except (EOFError, lzma.LZMAError, zlib.error, csv.Error) as exc:
             raise ValueError("CSV input is corrupt or incomplete, or its header exceeds parser limits.") from exc
     else:
@@ -260,7 +262,7 @@ def _reject_duplicate_headers(csv_file, delimiter=",", encoding="utf-8"):
         binary = isinstance(csv_file.read(0), bytes)
         source = io.TextIOWrapper(csv_file, encoding=encoding, newline="") if binary else csv_file
         try:
-            headers = next(csv.reader(header_lines(source), delimiter=delimiter), [])
+            headers = next(csv.reader(header_lines(source), delimiter=delimiter, skipinitialspace=skip_initial_space), [])
         except (EOFError, lzma.LZMAError, zlib.error, csv.Error) as exc:
             raise ValueError("CSV input is corrupt or incomplete, or its header exceeds parser limits.") from exc
         finally:
@@ -322,7 +324,9 @@ def _snapshot_csv_input(csv_file, max_bytes, encoding):
     return io.BytesIO(raw)
 
 
-def load_transactions(path, delimiter=",", max_rows=None, id_column=None, encoding="utf-8", max_bytes=None, expected_sha256=None):
+def load_transactions(path, delimiter=",", max_rows=None, id_column=None, encoding="utf-8", max_bytes=None, expected_sha256=None, skip_initial_space=False):
+    if not isinstance(skip_initial_space, bool):
+        raise ValueError("skip_initial_space must be a boolean.")
     if encoding not in ("utf-8", "utf-8-sig", "cp1252", "latin-1"):
         raise ValueError("Unsupported input encoding.")
     if max_rows is not None and (isinstance(max_rows, bool) or not isinstance(max_rows, int) or not 1 <= max_rows <= 10_000_000):
@@ -340,9 +344,9 @@ def load_transactions(path, delimiter=",", max_rows=None, id_column=None, encodi
             raise ValueError("CSV input SHA-256 does not match the expected digest.")
     elif max_bytes is not None:
         path = _snapshot_csv_input(path, max_bytes, encoding)
-    _reject_duplicate_headers(path, delimiter, encoding=encoding)
+    _reject_duplicate_headers(path, delimiter, encoding=encoding, skip_initial_space=skip_initial_space)
     try:
-        frame = pd.read_csv(path, **({"encoding": encoding} if encoding != "utf-8" else {}), **({"converters": {id_column: lambda value: "__id__" + value}} if id_column is not None else {}), **({"nrows": max_rows + 1} if max_rows is not None else {}), **({"sep": delimiter} if delimiter != "," else {}))
+        frame = pd.read_csv(path, **({"skipinitialspace": True} if skip_initial_space else {}), **({"encoding": encoding} if encoding != "utf-8" else {}), **({"converters": {id_column: lambda value: "__id__" + value}} if id_column is not None else {}), **({"nrows": max_rows + 1} if max_rows is not None else {}), **({"sep": delimiter} if delimiter != "," else {}))
     except (EOFError, lzma.LZMAError, zlib.error) as exc:
         raise ValueError("CSV input is corrupt or incomplete.") from exc
     if max_rows is not None and len(frame) > max_rows:
@@ -375,6 +379,7 @@ def main(argv=None):
     parser.add_argument("--encoding", choices=("utf-8", "utf-8-sig", "cp1252", "latin-1"), default="utf-8", help="Input CSV text encoding; output encoding remains UTF-8")
     parser.add_argument("--max-input-bytes", type=int, help="Snapshot and bound each decompressed CSV input (1..67108864 bytes)")
     parser.add_argument("--expect-input-sha256", help="Require the main CSV input to match this SHA-256 of decompressed bytes")
+    parser.add_argument("--skip-initial-space", action="store_true", help="Ignore spaces after delimiters consistently in headers and data")
     args = parser.parse_args(argv)
     if args.max_input_bytes is not None and not 1 <= args.max_input_bytes <= 64 * 1024 * 1024:
         parser.error("--max-input-bytes must be from 1 to 67108864")
@@ -387,7 +392,7 @@ def main(argv=None):
     delimiter = "\t" if args.delimiter == "tab" else args.delimiter
 
     try:
-        df = load_transactions(args.csv_file, **({"expected_sha256": args.expect_input_sha256} if args.expect_input_sha256 is not None else {}), **({"max_bytes": args.max_input_bytes} if args.max_input_bytes is not None else {}), **({"encoding": args.encoding} if args.encoding != "utf-8" else {}), **({"id_column": args.id_column} if args.id_column is not None else {}), **({"max_rows": args.max_input_rows} if args.max_input_rows is not None else {}), **({"delimiter": delimiter} if delimiter != "," else {}))
+        df = load_transactions(args.csv_file, **({"skip_initial_space": True} if args.skip_initial_space else {}), **({"expected_sha256": args.expect_input_sha256} if args.expect_input_sha256 is not None else {}), **({"max_bytes": args.max_input_bytes} if args.max_input_bytes is not None else {}), **({"encoding": args.encoding} if args.encoding != "utf-8" else {}), **({"id_column": args.id_column} if args.id_column is not None else {}), **({"max_rows": args.max_input_rows} if args.max_input_rows is not None else {}), **({"delimiter": delimiter} if delimiter != "," else {}))
         if args.start_date is not None or args.end_date is not None:
             df = filter_transactions_by_period(
                 df, start_date=args.start_date, end_date=args.end_date
@@ -402,7 +407,7 @@ def main(argv=None):
             if not args.json:
                 print("Period KPIs:", json.dumps(summary["period_breakdown"], allow_nan=False))
         if args.compare_csv:
-            previous_frame = load_transactions(args.compare_csv, **({"max_bytes": args.max_input_bytes} if args.max_input_bytes is not None else {}), **({"encoding": args.encoding} if args.encoding != "utf-8" else {}), **({"id_column": args.id_column} if args.id_column is not None else {}), **({"max_rows": args.max_input_rows} if args.max_input_rows is not None else {}), **({"delimiter": delimiter} if delimiter != "," else {}))
+            previous_frame = load_transactions(args.compare_csv, **({"skip_initial_space": True} if args.skip_initial_space else {}), **({"max_bytes": args.max_input_bytes} if args.max_input_bytes is not None else {}), **({"encoding": args.encoding} if args.encoding != "utf-8" else {}), **({"id_column": args.id_column} if args.id_column is not None else {}), **({"max_rows": args.max_input_rows} if args.max_input_rows is not None else {}), **({"delimiter": delimiter} if delimiter != "," else {}))
             if args.compare_start_date is not None or args.compare_end_date is not None:
                 previous_frame = filter_transactions_by_period(previous_frame, args.compare_start_date, args.compare_end_date)
             previous = calculate_kpis(previous_frame, print_report=not args.json)
