@@ -1,3 +1,5 @@
+from contextlib import contextmanager, ExitStack
+import stat
 import hashlib
 import hmac
 import zlib
@@ -324,6 +326,32 @@ def _snapshot_csv_input(csv_file, max_bytes, encoding):
     return io.BytesIO(raw)
 
 
+@contextmanager
+def _local_csv_source(source):
+    if not isinstance(source, (str, os.PathLike)) or (isinstance(source, str) and "://" in source):
+        yield source
+        return
+    source = os.path.expanduser(os.fspath(source))
+    descriptor = os.open(source, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    with ExitStack() as stack:
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise ValueError("CSV input must be a regular file.")
+            raw = stack.enter_context(os.fdopen(descriptor, "rb"))
+            descriptor = None
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+        suffix = Path(source).suffix.lower()
+        if suffix == ".gz":
+            raw = stack.enter_context(gzip.GzipFile(fileobj=raw))
+        elif suffix == ".bz2":
+            raw = stack.enter_context(bz2.BZ2File(raw))
+        elif suffix == ".xz":
+            raw = stack.enter_context(lzma.LZMAFile(raw))
+        yield raw
+
+
 def load_transactions(path, delimiter=",", max_rows=None, id_column=None, encoding="utf-8", max_bytes=None, expected_sha256=None, skip_initial_space=False):
     if not isinstance(skip_initial_space, bool):
         raise ValueError("skip_initial_space must be a boolean.")
@@ -335,30 +363,35 @@ def load_transactions(path, delimiter=",", max_rows=None, id_column=None, encodi
         raise ValueError("Unsupported input delimiter.")
     if id_column is not None and (not isinstance(id_column, str) or not id_column.strip() or id_column in {"date", "type", "amount"}):
         raise ValueError("Ledger ID column must be a distinct source identifier.")
-    if expected_sha256 is not None:
-        if not isinstance(expected_sha256, str) or len(expected_sha256) != 64 or any(c not in "0123456789abcdefABCDEF" for c in expected_sha256):
-            raise ValueError("expected_sha256 must be a 64-character hexadecimal digest.")
-        path = _snapshot_csv_input(path, max_bytes if max_bytes is not None else 64 * 1024 * 1024, encoding)
-        actual = hashlib.sha256(path.getbuffer()).hexdigest()
-        if not hmac.compare_digest(actual, expected_sha256.lower()):
-            raise ValueError("CSV input SHA-256 does not match the expected digest.")
-    elif max_bytes is not None:
-        path = _snapshot_csv_input(path, max_bytes, encoding)
-    _reject_duplicate_headers(path, delimiter, encoding=encoding, skip_initial_space=skip_initial_space)
-    try:
-        frame = pd.read_csv(path, **({"skipinitialspace": True} if skip_initial_space else {}), **({"encoding": encoding} if encoding != "utf-8" else {}), **({"converters": {id_column: lambda value: "__id__" + value}} if id_column is not None else {}), **({"nrows": max_rows + 1} if max_rows is not None else {}), **({"sep": delimiter} if delimiter != "," else {}))
-    except (EOFError, lzma.LZMAError, zlib.error) as exc:
-        raise ValueError("CSV input is corrupt or incomplete.") from exc
-    if max_rows is not None and len(frame) > max_rows:
-        raise ValueError("CSV input exceeds the configured row limit.")
-    if id_column is not None:
-        if id_column not in frame.columns:
-            raise ValueError("Ledger ID column was not found.")
-        frame[id_column] = frame[id_column].astype("string").str.slice(6)
-        identifiers = frame[id_column].str.strip()
-        if identifiers.isna().any() or identifiers.eq("").any() or identifiers.duplicated().any():
-            raise ValueError("Ledger IDs must be non-empty and unique within each input file.")
-    return frame
+    if max_bytes is not None and (isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or not 1 <= max_bytes <= 64 * 1024 * 1024):
+        raise ValueError("max_bytes must be an integer from 1 to 67108864.")
+    if expected_sha256 is not None and (not isinstance(expected_sha256, str) or len(expected_sha256) != 64 or any(c not in "0123456789abcdefABCDEF" for c in expected_sha256)):
+        raise ValueError("expected_sha256 must be a 64-character hexadecimal digest.")
+    with _local_csv_source(path) as path:
+        if expected_sha256 is not None:
+            if not isinstance(expected_sha256, str) or len(expected_sha256) != 64 or any(c not in "0123456789abcdefABCDEF" for c in expected_sha256):
+                raise ValueError("expected_sha256 must be a 64-character hexadecimal digest.")
+            path = _snapshot_csv_input(path, max_bytes if max_bytes is not None else 64 * 1024 * 1024, encoding)
+            actual = hashlib.sha256(path.getbuffer()).hexdigest()
+            if not hmac.compare_digest(actual, expected_sha256.lower()):
+                raise ValueError("CSV input SHA-256 does not match the expected digest.")
+        elif max_bytes is not None:
+            path = _snapshot_csv_input(path, max_bytes, encoding)
+        _reject_duplicate_headers(path, delimiter, encoding=encoding, skip_initial_space=skip_initial_space)
+        try:
+            frame = pd.read_csv(path, **({"skipinitialspace": True} if skip_initial_space else {}), **({"encoding": encoding} if encoding != "utf-8" else {}), **({"converters": {id_column: lambda value: "__id__" + value}} if id_column is not None else {}), **({"nrows": max_rows + 1} if max_rows is not None else {}), **({"sep": delimiter} if delimiter != "," else {}))
+        except (EOFError, lzma.LZMAError, zlib.error) as exc:
+            raise ValueError("CSV input is corrupt or incomplete.") from exc
+        if max_rows is not None and len(frame) > max_rows:
+            raise ValueError("CSV input exceeds the configured row limit.")
+        if id_column is not None:
+            if id_column not in frame.columns:
+                raise ValueError("Ledger ID column was not found.")
+            frame[id_column] = frame[id_column].astype("string").str.slice(6)
+            identifiers = frame[id_column].str.strip()
+            if identifiers.isna().any() or identifiers.eq("").any() or identifiers.duplicated().any():
+                raise ValueError("Ledger IDs must be non-empty and unique within each input file.")
+        return frame
 
 
 def main(argv=None):
