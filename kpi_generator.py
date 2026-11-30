@@ -352,7 +352,33 @@ def _local_csv_source(source):
         yield raw
 
 
-def load_transactions(path, delimiter=",", max_rows=None, id_column=None, encoding="utf-8", max_bytes=None, expected_sha256=None, skip_initial_space=False):
+def _validate_column_map(column_map):
+    if column_map is None:
+        return {}
+    if not isinstance(column_map, dict) or any(not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip() for k, v in column_map.items()):
+        raise ValueError("column_map must map non-empty source names to non-empty destination names.")
+    if len(set(column_map.values())) != len(column_map):
+        raise ValueError("Column mapping destinations must be unique.")
+    return dict(column_map)
+
+
+def _source_column(name, column_map):
+    return next((source for source, target in column_map.items() if target == name), name)
+
+
+def _rename_input_columns(frame, column_map):
+    if not column_map:
+        return frame
+    if set(column_map).difference(frame.columns):
+        raise ValueError("A mapped source column was not found.")
+    frame = frame.rename(columns=column_map)
+    if not frame.columns.is_unique:
+        raise ValueError("Column mapping would create duplicate output columns.")
+    return frame
+
+
+def load_transactions(path, delimiter=",", max_rows=None, id_column=None, encoding="utf-8", max_bytes=None, expected_sha256=None, skip_initial_space=False, column_map=None):
+    column_map = _validate_column_map(column_map)
     if not isinstance(skip_initial_space, bool):
         raise ValueError("skip_initial_space must be a boolean.")
     if encoding not in ("utf-8", "utf-8-sig", "cp1252", "latin-1"):
@@ -379,9 +405,10 @@ def load_transactions(path, delimiter=",", max_rows=None, id_column=None, encodi
             path = _snapshot_csv_input(path, max_bytes, encoding)
         _reject_duplicate_headers(path, delimiter, encoding=encoding, skip_initial_space=skip_initial_space)
         try:
-            frame = pd.read_csv(path, **({"skipinitialspace": True} if skip_initial_space else {}), **({"encoding": encoding} if encoding != "utf-8" else {}), **({"converters": {id_column: lambda value: "__id__" + value}} if id_column is not None else {}), **({"nrows": max_rows + 1} if max_rows is not None else {}), **({"sep": delimiter} if delimiter != "," else {}))
+            frame = pd.read_csv(path, **({"skipinitialspace": True} if skip_initial_space else {}), **({"encoding": encoding} if encoding != "utf-8" else {}), **({"converters": {_source_column(id_column, column_map): lambda value: "__id__" + value}} if id_column is not None else {}), **({"nrows": max_rows + 1} if max_rows is not None else {}), **({"sep": delimiter} if delimiter != "," else {}))
         except (EOFError, lzma.LZMAError, zlib.error) as exc:
             raise ValueError("CSV input is corrupt or incomplete.") from exc
+        frame = _rename_input_columns(frame, column_map)
         if max_rows is not None and len(frame) > max_rows:
             raise ValueError("CSV input exceeds the configured row limit.")
         if id_column is not None:
@@ -413,7 +440,14 @@ def main(argv=None):
     parser.add_argument("--max-input-bytes", type=int, help="Snapshot and bound each decompressed CSV input (1..67108864 bytes)")
     parser.add_argument("--expect-input-sha256", help="Require the main CSV input to match this SHA-256 of decompressed bytes")
     parser.add_argument("--skip-initial-space", action="store_true", help="Ignore spaces after delimiters consistently in headers and data")
+    parser.add_argument("--rename-column", action="append", default=[], metavar="SOURCE=TARGET", help="Map supplier column names to canonical names; repeatable")
     args = parser.parse_args(argv)
+    args.column_map = {}
+    for specification in args.rename_column:
+        source, separator, target = specification.partition("=")
+        if not separator or not source.strip() or not target.strip() or source in args.column_map:
+            parser.error("--rename-column requires unique SOURCE=TARGET mappings")
+        args.column_map[source] = target
     if args.max_input_bytes is not None and not 1 <= args.max_input_bytes <= 64 * 1024 * 1024:
         parser.error("--max-input-bytes must be from 1 to 67108864")
     if args.max_input_rows is not None and not 1 <= args.max_input_rows <= 10_000_000:
@@ -425,7 +459,7 @@ def main(argv=None):
     delimiter = "\t" if args.delimiter == "tab" else args.delimiter
 
     try:
-        df = load_transactions(args.csv_file, **({"skip_initial_space": True} if args.skip_initial_space else {}), **({"expected_sha256": args.expect_input_sha256} if args.expect_input_sha256 is not None else {}), **({"max_bytes": args.max_input_bytes} if args.max_input_bytes is not None else {}), **({"encoding": args.encoding} if args.encoding != "utf-8" else {}), **({"id_column": args.id_column} if args.id_column is not None else {}), **({"max_rows": args.max_input_rows} if args.max_input_rows is not None else {}), **({"delimiter": delimiter} if delimiter != "," else {}))
+        df = load_transactions(args.csv_file, **({"column_map": args.column_map} if args.column_map else {}), **({"skip_initial_space": True} if args.skip_initial_space else {}), **({"expected_sha256": args.expect_input_sha256} if args.expect_input_sha256 is not None else {}), **({"max_bytes": args.max_input_bytes} if args.max_input_bytes is not None else {}), **({"encoding": args.encoding} if args.encoding != "utf-8" else {}), **({"id_column": args.id_column} if args.id_column is not None else {}), **({"max_rows": args.max_input_rows} if args.max_input_rows is not None else {}), **({"delimiter": delimiter} if delimiter != "," else {}))
         if args.start_date is not None or args.end_date is not None:
             df = filter_transactions_by_period(
                 df, start_date=args.start_date, end_date=args.end_date
@@ -440,7 +474,7 @@ def main(argv=None):
             if not args.json:
                 print("Period KPIs:", json.dumps(summary["period_breakdown"], allow_nan=False))
         if args.compare_csv:
-            previous_frame = load_transactions(args.compare_csv, **({"skip_initial_space": True} if args.skip_initial_space else {}), **({"max_bytes": args.max_input_bytes} if args.max_input_bytes is not None else {}), **({"encoding": args.encoding} if args.encoding != "utf-8" else {}), **({"id_column": args.id_column} if args.id_column is not None else {}), **({"max_rows": args.max_input_rows} if args.max_input_rows is not None else {}), **({"delimiter": delimiter} if delimiter != "," else {}))
+            previous_frame = load_transactions(args.compare_csv, **({"column_map": args.column_map} if args.column_map else {}), **({"skip_initial_space": True} if args.skip_initial_space else {}), **({"max_bytes": args.max_input_bytes} if args.max_input_bytes is not None else {}), **({"encoding": args.encoding} if args.encoding != "utf-8" else {}), **({"id_column": args.id_column} if args.id_column is not None else {}), **({"max_rows": args.max_input_rows} if args.max_input_rows is not None else {}), **({"delimiter": delimiter} if delimiter != "," else {}))
             if args.compare_start_date is not None or args.compare_end_date is not None:
                 previous_frame = filter_transactions_by_period(previous_frame, args.compare_start_date, args.compare_end_date)
             previous = calculate_kpis(previous_frame, print_report=not args.json)
