@@ -2,6 +2,7 @@ from contextlib import contextmanager, ExitStack
 import stat
 import hashlib
 import hmac
+import zipfile
 import zlib
 import gzip
 import bz2
@@ -240,7 +241,7 @@ def _validate_record_width(lines, headers, max_rows, delimiter=",", skip_initial
                 state, fields, nonblank = "start", 1, False
                 skip_lf = char == "\r"
                 continue
-            if not char.isspace():
+            if char not in " \t\r\n":
                 nonblank = True
             if state == "afterquote":
                 if char == quotechar:
@@ -411,7 +412,21 @@ def _local_csv_source(source):
             raw = stack.enter_context(bz2.BZ2File(raw))
         elif suffix == ".xz":
             raw = stack.enter_context(lzma.LZMAFile(raw))
-        yield raw
+        elif suffix == ".zip":
+            try:
+                archive = stack.enter_context(zipfile.ZipFile(raw))
+                members = [member for member in archive.infolist() if not member.is_dir()]
+                if len(members) != 1:
+                    raise ValueError("ZIP CSV input must contain exactly one regular member.")
+                if members[0].flag_bits & 1:
+                    raise ValueError("Encrypted ZIP CSV input is not supported.")
+                raw = stack.enter_context(archive.open(members[0]))
+            except (zipfile.BadZipFile, NotImplementedError) as exc:
+                raise ValueError("ZIP CSV input is corrupt or uses unsupported compression.") from exc
+        try:
+            yield raw
+        except zipfile.BadZipFile as exc:
+            raise ValueError("ZIP CSV input is corrupt or incomplete.") from exc
 
 
 def _validate_column_map(column_map):
@@ -439,7 +454,9 @@ def _rename_input_columns(frame, column_map):
     return frame
 
 
-def load_transactions(path, delimiter=",", max_rows=None, id_column=None, encoding="utf-8", max_bytes=None, expected_sha256=None, skip_initial_space=False, column_map=None, quotechar=chr(34)):
+def load_transactions(path, delimiter=",", max_rows=None, id_column=None, encoding="utf-8", max_bytes=None, expected_sha256=None, skip_initial_space=False, column_map=None, quotechar=chr(34), decimal="."):
+    if decimal not in (".", ","):
+        raise ValueError("decimal must be a dot or comma.")
     if quotechar not in (chr(34), chr(39)):
         raise ValueError("quotechar must be a single or double quote.")
     column_map = _validate_column_map(column_map)
@@ -469,7 +486,7 @@ def load_transactions(path, delimiter=",", max_rows=None, id_column=None, encodi
             path = _snapshot_csv_input(path, max_bytes, encoding)
         _reject_duplicate_headers(path, delimiter, encoding=encoding, skip_initial_space=skip_initial_space, max_rows=max_rows, quotechar=quotechar)
         try:
-            frame = pd.read_csv(path, **({"quotechar": quotechar} if quotechar != chr(34) else {}), **({"skipinitialspace": True} if skip_initial_space else {}), **({"encoding": encoding} if encoding != "utf-8" else {}), **({"converters": {_source_column(id_column, column_map): lambda value: "__id__" + value}} if id_column is not None else {}), **({"nrows": max_rows + 1} if max_rows is not None else {}), **({"sep": delimiter} if delimiter != "," else {}))
+            frame = pd.read_csv(path, **({"decimal": decimal} if decimal != "." else {}), **({"quotechar": quotechar} if quotechar != chr(34) else {}), **({"skipinitialspace": True} if skip_initial_space else {}), **({"encoding": encoding} if encoding != "utf-8" else {}), **({"converters": {_source_column(id_column, column_map): lambda value: "__id__" + value}} if id_column is not None else {}), **({"nrows": max_rows + 1} if max_rows is not None else {}), **({"sep": delimiter} if delimiter != "," else {}))
         except (EOFError, lzma.LZMAError, zlib.error) as exc:
             raise ValueError("CSV input is corrupt or incomplete.") from exc
         frame = _rename_input_columns(frame, column_map)
@@ -506,6 +523,7 @@ def main(argv=None):
     parser.add_argument("--skip-initial-space", action="store_true", help="Ignore spaces after delimiters consistently in headers and data")
     parser.add_argument("--rename-column", action="append", default=[], metavar="SOURCE=TARGET", help="Map supplier column names to canonical names; repeatable")
     parser.add_argument("--quotechar", choices=(chr(34),chr(39)), default=chr(34), help="Input CSV quoting character; output dialect is unchanged")
+    parser.add_argument("--decimal", choices=(".",","), default=".", help="Numeric decimal mark used by the input CSV")
     args = parser.parse_args(argv)
     args.column_map = {}
     for specification in args.rename_column:
@@ -524,7 +542,7 @@ def main(argv=None):
     delimiter = "\t" if args.delimiter == "tab" else args.delimiter
 
     try:
-        df = load_transactions(args.csv_file, **({"quotechar": args.quotechar} if args.quotechar != chr(34) else {}), **({"column_map": args.column_map} if args.column_map else {}), **({"skip_initial_space": True} if args.skip_initial_space else {}), **({"expected_sha256": args.expect_input_sha256} if args.expect_input_sha256 is not None else {}), **({"max_bytes": args.max_input_bytes} if args.max_input_bytes is not None else {}), **({"encoding": args.encoding} if args.encoding != "utf-8" else {}), **({"id_column": args.id_column} if args.id_column is not None else {}), **({"max_rows": args.max_input_rows} if args.max_input_rows is not None else {}), **({"delimiter": delimiter} if delimiter != "," else {}))
+        df = load_transactions(args.csv_file, **({"decimal": args.decimal} if args.decimal != "." else {}), **({"quotechar": args.quotechar} if args.quotechar != chr(34) else {}), **({"column_map": args.column_map} if args.column_map else {}), **({"skip_initial_space": True} if args.skip_initial_space else {}), **({"expected_sha256": args.expect_input_sha256} if args.expect_input_sha256 is not None else {}), **({"max_bytes": args.max_input_bytes} if args.max_input_bytes is not None else {}), **({"encoding": args.encoding} if args.encoding != "utf-8" else {}), **({"id_column": args.id_column} if args.id_column is not None else {}), **({"max_rows": args.max_input_rows} if args.max_input_rows is not None else {}), **({"delimiter": delimiter} if delimiter != "," else {}))
         if args.start_date is not None or args.end_date is not None:
             df = filter_transactions_by_period(
                 df, start_date=args.start_date, end_date=args.end_date
@@ -539,7 +557,7 @@ def main(argv=None):
             if not args.json:
                 print("Period KPIs:", json.dumps(summary["period_breakdown"], allow_nan=False))
         if args.compare_csv:
-            previous_frame = load_transactions(args.compare_csv, **({"quotechar": args.quotechar} if args.quotechar != chr(34) else {}), **({"column_map": args.column_map} if args.column_map else {}), **({"skip_initial_space": True} if args.skip_initial_space else {}), **({"max_bytes": args.max_input_bytes} if args.max_input_bytes is not None else {}), **({"encoding": args.encoding} if args.encoding != "utf-8" else {}), **({"id_column": args.id_column} if args.id_column is not None else {}), **({"max_rows": args.max_input_rows} if args.max_input_rows is not None else {}), **({"delimiter": delimiter} if delimiter != "," else {}))
+            previous_frame = load_transactions(args.compare_csv, **({"decimal": args.decimal} if args.decimal != "." else {}), **({"quotechar": args.quotechar} if args.quotechar != chr(34) else {}), **({"column_map": args.column_map} if args.column_map else {}), **({"skip_initial_space": True} if args.skip_initial_space else {}), **({"max_bytes": args.max_input_bytes} if args.max_input_bytes is not None else {}), **({"encoding": args.encoding} if args.encoding != "utf-8" else {}), **({"id_column": args.id_column} if args.id_column is not None else {}), **({"max_rows": args.max_input_rows} if args.max_input_rows is not None else {}), **({"delimiter": delimiter} if delimiter != "," else {}))
             if args.compare_start_date is not None or args.compare_end_date is not None:
                 previous_frame = filter_transactions_by_period(previous_frame, args.compare_start_date, args.compare_end_date)
             previous = calculate_kpis(previous_frame, print_report=not args.json)
