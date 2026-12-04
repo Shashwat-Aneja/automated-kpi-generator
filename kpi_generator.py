@@ -403,8 +403,14 @@ def _snapshot_csv_input(csv_file, max_bytes, encoding):
 
 
 @contextmanager
-def _local_csv_source(source):
+def _local_csv_source(source, compression="infer"):
+    if compression not in ("infer", "none", "gzip", "bz2", "xz", None):
+        raise ValueError("compression must be infer, none, gzip, bz2 or xz.")
+    if compression is None:
+        compression = "none"
     if not isinstance(source, (str, os.PathLike)) or (isinstance(source, str) and "://" in source):
+        if compression != "infer" and (isinstance(source, str) or compression != "none"):
+            raise ValueError("Explicit compression requires a local file path.")
         yield source
         return
     source = os.path.expanduser(os.fspath(source))
@@ -418,7 +424,7 @@ def _local_csv_source(source):
         finally:
             if descriptor is not None:
                 os.close(descriptor)
-        suffix = Path(source).suffix.lower()
+        suffix = Path(source).suffix.lower() if compression == "infer" else {"none": "", "gzip": ".gz", "bz2": ".bz2", "xz": ".xz"}[compression]
         if suffix == ".gz":
             raw = stack.enter_context(gzip.GzipFile(fileobj=raw))
         elif suffix == ".bz2":
@@ -469,7 +475,9 @@ def _rename_input_columns(frame, column_map):
     return frame
 
 
-def load_transactions(path, delimiter=",", max_rows=None, id_column=None, encoding="utf-8", max_bytes=None, expected_sha256=None, skip_initial_space=False, column_map=None, quotechar=chr(34), decimal=".", strip_headers=False):
+def load_transactions(path, delimiter=",", max_rows=None, id_column=None, encoding="utf-8", max_bytes=None, expected_sha256=None, skip_initial_space=False, column_map=None, quotechar=chr(34), decimal=".", strip_headers=False, compression="infer"):
+    if compression not in ("infer", "none", "gzip", "bz2", "xz", None):
+        raise ValueError("compression must be infer, none, gzip, bz2 or xz.")
     if not isinstance(strip_headers, bool):
         raise ValueError("strip_headers must be a boolean.")
     if decimal not in (".", ","):
@@ -491,7 +499,7 @@ def load_transactions(path, delimiter=",", max_rows=None, id_column=None, encodi
         raise ValueError("max_bytes must be an integer from 1 to 67108864.")
     if expected_sha256 is not None and (not isinstance(expected_sha256, str) or len(expected_sha256) != 64 or any(c not in "0123456789abcdefABCDEF" for c in expected_sha256)):
         raise ValueError("expected_sha256 must be a 64-character hexadecimal digest.")
-    with _local_csv_source(path) as path:
+    with _local_csv_source(path, **({"compression": compression} if compression != "infer" else {})) as path:
         if expected_sha256 is not None:
             if not isinstance(expected_sha256, str) or len(expected_sha256) != 64 or any(c not in "0123456789abcdefABCDEF" for c in expected_sha256):
                 raise ValueError("expected_sha256 must be a 64-character hexadecimal digest.")
@@ -548,6 +556,7 @@ def main(argv=None):
     parser.add_argument("--quotechar", choices=(chr(34),chr(39)), default=chr(34), help="Input CSV quoting character; output dialect is unchanged")
     parser.add_argument("--decimal", choices=(".",","), default=".", help="Numeric decimal mark used by the input CSV")
     parser.add_argument("--strip-headers", action="store_true", help="Trim supplier column names before mapping and parsing; reject resulting collisions")
+    parser.add_argument("--input-compression", choices=("infer","none","gzip","bz2","xz"), default="infer", help="Override local CSV compression when filenames lack or misstate their suffix")
     args = parser.parse_args(argv)
     args.column_map = {}
     for specification in args.rename_column:
@@ -566,7 +575,7 @@ def main(argv=None):
     delimiter = "\t" if args.delimiter == "tab" else args.delimiter
 
     try:
-        df = load_transactions(args.csv_file, **({"strip_headers": True} if args.strip_headers else {}), **({"decimal": args.decimal} if args.decimal != "." else {}), **({"quotechar": args.quotechar} if args.quotechar != chr(34) else {}), **({"column_map": args.column_map} if args.column_map else {}), **({"skip_initial_space": True} if args.skip_initial_space else {}), **({"expected_sha256": args.expect_input_sha256} if args.expect_input_sha256 is not None else {}), **({"max_bytes": args.max_input_bytes} if args.max_input_bytes is not None else {}), **({"encoding": args.encoding} if args.encoding != "utf-8" else {}), **({"id_column": args.id_column} if args.id_column is not None else {}), **({"max_rows": args.max_input_rows} if args.max_input_rows is not None else {}), **({"delimiter": delimiter} if delimiter != "," else {}))
+        df = load_transactions(args.csv_file, **({"compression": args.input_compression} if args.input_compression != "infer" else {}),  **({"strip_headers": True} if args.strip_headers else {}), **({"decimal": args.decimal} if args.decimal != "." else {}), **({"quotechar": args.quotechar} if args.quotechar != chr(34) else {}), **({"column_map": args.column_map} if args.column_map else {}), **({"skip_initial_space": True} if args.skip_initial_space else {}), **({"expected_sha256": args.expect_input_sha256} if args.expect_input_sha256 is not None else {}), **({"max_bytes": args.max_input_bytes} if args.max_input_bytes is not None else {}), **({"encoding": args.encoding} if args.encoding != "utf-8" else {}), **({"id_column": args.id_column} if args.id_column is not None else {}), **({"max_rows": args.max_input_rows} if args.max_input_rows is not None else {}), **({"delimiter": delimiter} if delimiter != "," else {}))
         if args.start_date is not None or args.end_date is not None:
             df = filter_transactions_by_period(
                 df, start_date=args.start_date, end_date=args.end_date
@@ -581,7 +590,7 @@ def main(argv=None):
             if not args.json:
                 print("Period KPIs:", json.dumps(summary["period_breakdown"], allow_nan=False))
         if args.compare_csv:
-            previous_frame = load_transactions(args.compare_csv, **({"strip_headers": True} if args.strip_headers else {}), **({"decimal": args.decimal} if args.decimal != "." else {}), **({"quotechar": args.quotechar} if args.quotechar != chr(34) else {}), **({"column_map": args.column_map} if args.column_map else {}), **({"skip_initial_space": True} if args.skip_initial_space else {}), **({"max_bytes": args.max_input_bytes} if args.max_input_bytes is not None else {}), **({"encoding": args.encoding} if args.encoding != "utf-8" else {}), **({"id_column": args.id_column} if args.id_column is not None else {}), **({"max_rows": args.max_input_rows} if args.max_input_rows is not None else {}), **({"delimiter": delimiter} if delimiter != "," else {}))
+            previous_frame = load_transactions(args.compare_csv, **({"compression": args.input_compression} if args.input_compression != "infer" else {}),  **({"strip_headers": True} if args.strip_headers else {}), **({"decimal": args.decimal} if args.decimal != "." else {}), **({"quotechar": args.quotechar} if args.quotechar != chr(34) else {}), **({"column_map": args.column_map} if args.column_map else {}), **({"skip_initial_space": True} if args.skip_initial_space else {}), **({"max_bytes": args.max_input_bytes} if args.max_input_bytes is not None else {}), **({"encoding": args.encoding} if args.encoding != "utf-8" else {}), **({"id_column": args.id_column} if args.id_column is not None else {}), **({"max_rows": args.max_input_rows} if args.max_input_rows is not None else {}), **({"delimiter": delimiter} if delimiter != "," else {}))
             if args.compare_start_date is not None or args.compare_end_date is not None:
                 previous_frame = filter_transactions_by_period(previous_frame, args.compare_start_date, args.compare_end_date)
             previous = calculate_kpis(previous_frame, print_report=not args.json)
