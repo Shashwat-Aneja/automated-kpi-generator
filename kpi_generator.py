@@ -503,7 +503,7 @@ def _snapshot_csv_input(csv_file, max_bytes, encoding):
 
 
 @contextmanager
-def _local_csv_source(source, compression="infer", zip_member=None):
+def _local_csv_source(source, compression="infer", zip_member=None, member_limit=None):
     if compression not in ("infer", "none", "gzip", "bz2", "xz", "zip", "detect", None):
         raise ValueError("compression must be infer, none, gzip, bz2, xz, zip or detect.")
     if zip_member is not None:
@@ -561,6 +561,10 @@ def _local_csv_source(source, compression="infer", zip_member=None):
                     raise ValueError("ZIP CSV input member must be a regular file, not a symlink or special file.")
                 if members[0].flag_bits & 1:
                     raise ValueError("Encrypted ZIP CSV input is not supported.")
+                # A fast rejection only. The downstream snapshot still
+                # enforces the limit on bytes actually read.
+                if member_limit is not None and members[0].file_size > member_limit:
+                    raise ValueError("CSV input exceeds the configured decompressed byte limit.")
                 raw = stack.enter_context(archive.open(members[0]))
             except (zipfile.BadZipFile, NotImplementedError) as exc:
                 raise ValueError("ZIP CSV input is corrupt or uses unsupported compression.") from exc
@@ -703,7 +707,10 @@ def load_transactions(path, delimiter=",", max_rows=None, id_column=None, encodi
         raise ValueError("max_bytes must be an integer from 1 to 67108864.")
     if expected_sha256 is not None and (not isinstance(expected_sha256, str) or len(expected_sha256) != 64 or any(c not in "0123456789abcdefABCDEF" for c in expected_sha256)):
         raise ValueError("expected_sha256 must be a 64-character hexadecimal digest.")
-    with _local_csv_source(path, **({"zip_member": zip_member} if zip_member is not None else {}), **({"compression": compression} if compression != "infer" else {})) as path:
+    member_limit = max_bytes
+    if member_limit is None and expected_sha256 is not None:
+        member_limit = 64 * 1024 * 1024
+    with _local_csv_source(path, **({"member_limit": member_limit} if member_limit is not None else {}), **({"zip_member": zip_member} if zip_member is not None else {}), **({"compression": compression} if compression != "infer" else {})) as path:
         if encoding == "detect":
             encoding = _detect_csv_encoding(path)
         if expected_sha256 is not None:
