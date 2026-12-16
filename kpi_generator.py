@@ -784,7 +784,10 @@ def load_transactions(path, delimiter=",", max_rows=None, id_column=None, encodi
             if set(input_columns).difference(input_headers):
                 raise ValueError("A selected input column was not found after header transforms.")
         if (column_map or id_column is not None) and input_headers is not None:
-            materialized_headers = [name for name in input_headers if input_columns is None or name in input_columns]
+            # Keep source order while avoiding a scan of the entire
+            # projection for each input header.
+            selected = set(input_columns) if input_columns is not None else None
+            materialized_headers = [name for name in input_headers if selected is None or name in selected]
             if set(column_map).difference(materialized_headers):
                 raise ValueError("A mapped source column was not found.")
             mapped_headers = [column_map.get(name, name) for name in materialized_headers]
