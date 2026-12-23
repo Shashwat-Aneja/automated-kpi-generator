@@ -867,7 +867,7 @@ def load_transactions(path, delimiter=",", max_rows=None, id_column=None, encodi
                 raise ValueError("Column projection requires a local path or seekable stream, not a URL.")
             if set(input_columns).difference(input_headers):
                 raise ValueError("A selected input column was not found after header transforms.")
-        if (column_map or id_column is not None) and input_headers is not None:
+        if (column_map or unique_by or id_column is not None) and input_headers is not None:
             # Keep source order while avoiding a scan of the entire
             # projection for each input header.
             selected = set(input_columns) if input_columns is not None else None
@@ -879,6 +879,8 @@ def load_transactions(path, delimiter=",", max_rows=None, id_column=None, encodi
                 raise ValueError("Column mapping would create duplicate output columns.")
             if id_column is not None and id_column not in mapped_headers:
                 raise ValueError("Ledger ID column was not found.")
+            if unique_by and set(unique_by).difference(mapped_headers):
+                raise ValueError("CSV key columns must be present after mapping.")
         try:
             frame = pd.read_csv(path, **({"escapechar": escapechar} if escapechar is not None else {}), **({"thousands": thousands} if thousands is not None else {}), **({"usecols": input_columns} if input_columns is not None else {}), **({"na_values": na_values} if na_values is not None else {}), **({"keep_default_na": False} if keep_na_text else {}), **({"header": 0, "names": input_headers} if strip_headers or normalize_headers or casefold_headers else {}), **({"decimal": decimal} if decimal != "." else {}), **({"quotechar": quotechar} if quotechar != chr(34) else {}), **({"skipinitialspace": True} if skip_initial_space else {}), **({"encoding": encoding} if encoding != "utf-8" else {}), **({"converters": {_source_column(id_column, column_map): lambda value: "__id__" + value}} if id_column is not None else {}), **({"nrows": max_rows + 1} if max_rows is not None else {}), **({"sep": delimiter} if delimiter != "," else {}))
         except (gzip.BadGzipFile, EOFError, lzma.LZMAError, zlib.error) as exc:
