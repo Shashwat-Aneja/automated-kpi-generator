@@ -942,6 +942,10 @@ def load_transactions(path, delimiter=",", max_rows=None, id_column=None, encodi
         except (gzip.BadGzipFile, EOFError, lzma.LZMAError, zlib.error) as exc:
             raise ValueError("CSV input is corrupt or incomplete.") from exc
         frame = _rename_input_columns(frame, column_map)
+        if id_column is not None:
+            if id_column not in frame.columns:
+                raise ValueError("Ledger ID column was not found.")
+            frame[id_column] = frame[id_column].astype("string").str.slice(6)
         if nonblank_columns or unique_by or sorted_by or finite_columns or grouped_by:
             checked = set()
 
@@ -1015,9 +1019,6 @@ def load_transactions(path, delimiter=",", max_rows=None, id_column=None, encodi
         if max_rows is not None and len(frame) > max_rows:
             raise ValueError("CSV input exceeds the configured row limit.")
         if id_column is not None:
-            if id_column not in frame.columns:
-                raise ValueError("Ledger ID column was not found.")
-            frame[id_column] = frame[id_column].astype("string").str.slice(6)
             identifiers = frame[id_column].str.strip()
             if identifiers.isna().any() or identifiers.eq("").any() or identifiers.duplicated().any():
                 raise ValueError("Ledger IDs must be non-empty and unique within each input file.")
