@@ -910,7 +910,7 @@ def load_transactions(path, delimiter=",", max_rows=None, id_column=None, encodi
                 raise ValueError("Column projection requires a local path or seekable stream, not a URL.")
             if set(input_columns).difference(input_headers):
                 raise ValueError("A selected input column was not found after header transforms.")
-        if (column_map or nonblank_columns or sorted_by or text_columns or unique_by or id_column is not None) and input_headers is not None:
+        if (finite_columns or grouped_by or column_map or nonblank_columns or sorted_by or text_columns or unique_by or id_column is not None) and input_headers is not None:
             # Keep source order while avoiding a scan of the entire
             # projection for each input header.
             selected = set(input_columns) if input_columns is not None else None
@@ -922,6 +922,10 @@ def load_transactions(path, delimiter=",", max_rows=None, id_column=None, encodi
                 raise ValueError("Column mapping would create duplicate output columns.")
             if id_column is not None and id_column not in mapped_headers:
                 raise ValueError("Ledger ID column was not found.")
+            if finite_columns and set(finite_columns).difference(mapped_headers):
+                raise ValueError("Numeric columns must be present after mapping.")
+            if grouped_by and set(grouped_by).difference(mapped_headers):
+                raise ValueError("Grouping columns must be present after mapping.")
             if nonblank_columns and set(nonblank_columns).difference(mapped_headers):
                 raise ValueError("Nonblank columns must be present after mapping.")
             if sorted_by and set(sorted_by).difference(mapped_headers):
